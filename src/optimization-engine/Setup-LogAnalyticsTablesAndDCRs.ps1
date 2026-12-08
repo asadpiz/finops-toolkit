@@ -41,6 +41,9 @@ The name of the AOE SQL database.
 .PARAMETER CloudEnvironment
 The Azure cloud environment. Default is AzureCloud. Supported: AzureCloud, AzureChinaCloud, AzureUSGovernment.
 
+.PARAMETER SqlAccessToken
+Optional SQL access token supplied securely when setup runs through the private Windows worker.
+
 .EXAMPLE
 .\Setup-LogAnalyticsTablesAndDCRs.ps1 `
     -ResourceGroupName "rg-aoe" `
@@ -75,7 +78,10 @@ param (
     [string] $SqlDatabaseName,
 
     [Parameter(Mandatory = $false)]
-    [string] $CloudEnvironment = "AzureCloud"
+    [string] $CloudEnvironment = "AzureCloud",
+
+    [Parameter(Mandatory = $false)]
+    [securestring] $SqlAccessToken
 )
 
 $ErrorActionPreference = "Stop"
@@ -132,8 +138,14 @@ Write-Host "DCE Logs Ingestion endpoint: $dceLogsIngestionEndpoint" -ForegroundC
 
 # Discover the DCE resource ID by searching for DCEs in the resource group whose logsIngestion endpoint matches
 
-$dceListResponse = Get-AzDataCollectionEndpoint -ResourceGroupName $ResourceGroupName -ErrorAction SilentlyContinue
-$matchedDce = $dceListResponse | Where-Object { $_.LogIngestionEndpoint -eq $dceLogsIngestionEndpoint }
+$dceListPath = "/subscriptions/$currentSubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Insights/dataCollectionEndpoints?api-version=2022-06-01"
+$dceListResponse = Invoke-AzRestMethod -Method GET -Path $dceListPath
+if ($dceListResponse.StatusCode -ne 200)
+{
+    throw "Could not list Data Collection Endpoints: $($dceListResponse.Content)"
+}
+$matchedDce = ($dceListResponse.Content | ConvertFrom-Json).value |
+    Where-Object { $_.properties.logsIngestion.endpoint -eq $dceLogsIngestionEndpoint }
 if ($null -eq $matchedDce)
 {
     throw "Could not find a Data Collection Endpoint in resource group $ResourceGroupName with logsIngestion endpoint '$dceLogsIngestionEndpoint'."
@@ -1126,7 +1138,11 @@ switch ($CloudEnvironment)
     "AzureUSGovernment" { $azureSqlDomain = "database.usgovcloudapi.net" }
     default { $azureSqlDomain = "database.windows.net" }
 }
-$sqlToken = (Get-AzAccessToken -ResourceUrl "https://$azureSqlDomain/" -AsSecureString).Token | ConvertFrom-SecureString -AsPlainText
+if ($null -eq $SqlAccessToken)
+{
+    $SqlAccessToken = (Get-AzAccessToken -ResourceUrl "https://$azureSqlDomain/" -AsSecureString).Token
+}
+$sqlToken = [Net.NetworkCredential]::new('', $SqlAccessToken).Password
 
 $sqlConnectionString = "Server=tcp:$SqlServerName,1433;Database=$SqlDatabaseName;Encrypt=True;Connection Timeout=120;"
 
@@ -1177,8 +1193,14 @@ END
 }
 catch
 {
-    Write-Host "Could not update SQL control table: $($_.Exception.Message)" -ForegroundColor Yellow
-    Write-Host "You may need to update the DCRImmutableId column manually or ensure the managed identity has db_datareader/db_datawriter access." -ForegroundColor Yellow
+    throw "Could not update SQL control table: $($_.Exception.Message). Ensure the deployment identity can update LogAnalyticsIngestControl."
+}
+finally
+{
+    if ($null -ne $sqlConnection)
+    {
+        $sqlConnection.Dispose()
+    }
 }
 #endregion
 

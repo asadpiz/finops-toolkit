@@ -21,6 +21,14 @@ param baseTime string
 param resourceTags object
 param contributorRoleAssignmentGuid string
 
+param enablePrivateNetworking bool = false
+param privateEndpointSubnetId string = ''
+param privateEndpointLocation string = projectLocation
+param privateDnsZoneResourceIds object = {}
+param monitorPrivateLinkScopeResourceId string = ''
+param hybridWorkerGroupName string = ''
+param createPrivateInfrastructure bool = false
+
 param argDiskExportJobId string = newGuid()
 param argVhdExportJobId string = newGuid()
 param argVmExportJobId string = newGuid()
@@ -1567,6 +1575,8 @@ resource logAnalyticsWorkspace 'microsoft.operationalinsights/workspaces@2020-08
       name: 'pergb2018'
     }
     retentionInDays: logAnalyticsRetentionDays
+    publicNetworkAccessForIngestion: enablePrivateNetworking ? 'Disabled' : 'Enabled'
+    publicNetworkAccessForQuery: enablePrivateNetworking ? 'Disabled' : 'Enabled'
   }
 }
 
@@ -1576,7 +1586,7 @@ resource dataCollectionEndpoint 'Microsoft.Insights/dataCollectionEndpoints@2022
   tags: resourceTags
   properties: {
     networkAcls: {
-      publicNetworkAccess: 'Enabled'
+      publicNetworkAccess: enablePrivateNetworking ? 'Disabled' : 'Enabled'
     }
   }
 }
@@ -1591,11 +1601,12 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2022-09-01' = {
   kind: 'StorageV2'
   properties: {
     allowBlobPublicAccess: false
+    publicNetworkAccess: enablePrivateNetworking ? 'Disabled' : 'Enabled'
     networkAcls: {
-      bypass: 'AzureServices'
+      bypass: enablePrivateNetworking ? 'None' : 'AzureServices'
       virtualNetworkRules: []
       ipRules: []
-      defaultAction: 'Allow'
+      defaultAction: enablePrivateNetworking ? 'Deny' : 'Allow'
     }
     supportsHttpsTrafficOnly: true
     encryption: {
@@ -1707,26 +1718,26 @@ resource existingSqlServer 'Microsoft.Sql/servers@2022-05-01-preview' existing =
   name: sqlServerName
 }
 
-resource sqlServer 'Microsoft.Sql/servers@2022-05-01-preview' = if (!sqlServerAlreadyExists) {
+resource sqlServer 'Microsoft.Sql/servers@2022-05-01-preview' = if (!sqlServerAlreadyExists || enablePrivateNetworking) {
   name: sqlServerName
   location: projectLocation
   tags: resourceTags
   properties: {
     version: '12.0'
-    publicNetworkAccess: 'Enabled'
+    publicNetworkAccess: enablePrivateNetworking ? 'Disabled' : 'Enabled'
     minimalTlsVersion: '1.2'
     administrators: {
       administratorType: 'ActiveDirectory'
       azureADOnlyAuthentication: true
       login: userPrincipalName
-      principalType: sqlAdminPrincipalType
+      principalType: sqlAdminPrincipalType == 'ServicePrincipal' ? 'Application' : sqlAdminPrincipalType
       sid: userObjectId
       tenantId: tenant().tenantId
     }
   }
 }
 
-resource sqlAdminsResource 'Microsoft.Sql/servers/administrators@2022-05-01-preview' = if (sqlServerAlreadyExists) {
+resource sqlAdminsResource 'Microsoft.Sql/servers/administrators@2022-05-01-preview' = if (sqlServerAlreadyExists && !enablePrivateNetworking) {
   parent: existingSqlServer
   name: 'ActiveDirectory'
   properties: {
@@ -1737,7 +1748,7 @@ resource sqlAdminsResource 'Microsoft.Sql/servers/administrators@2022-05-01-prev
     }
 }
 
-resource sqlAzureAdOnly 'Microsoft.Sql/servers/azureADOnlyAuthentications@2022-05-01-preview' = if (sqlServerAlreadyExists) {
+resource sqlAzureAdOnly 'Microsoft.Sql/servers/azureADOnlyAuthentications@2022-05-01-preview' = if (sqlServerAlreadyExists && !enablePrivateNetworking) {
   name: 'Default'
   parent: existingSqlServer
   properties: {
@@ -1746,7 +1757,7 @@ resource sqlAzureAdOnly 'Microsoft.Sql/servers/azureADOnlyAuthentications@2022-0
   dependsOn:[sqlAdminsResource]
 }
 
-resource sqlServerFirewall 'Microsoft.Sql/servers/firewallRules@2022-05-01-preview' = {
+resource sqlServerFirewall 'Microsoft.Sql/servers/firewallRules@2022-05-01-preview' = if (!enablePrivateNetworking) {
   parent: sqlServer
   name: 'AllowAllWindowsAzureIps'
   properties: {
@@ -1787,7 +1798,7 @@ resource sqlServerName_sqlDatabaseName_default 'Microsoft.Sql/servers/databases/
   ]
 }
 
-resource automationAccount 'Microsoft.Automation/automationAccounts@2020-01-13-preview' = {
+resource automationAccount 'Microsoft.Automation/automationAccounts@2023-11-01' = {
   name: automationAccountName
   location: projectLocation
   tags: resourceTags
@@ -1795,10 +1806,17 @@ resource automationAccount 'Microsoft.Automation/automationAccounts@2020-01-13-p
     type: 'SystemAssigned'
   }
   properties: {
+    publicNetworkAccess: !enablePrivateNetworking
     sku: {
       name: 'Basic'
     }
   }
+}
+
+resource privateWorkerGroup 'Microsoft.Automation/automationAccounts/hybridRunbookWorkerGroups@2023-11-01' = if (createPrivateInfrastructure) {
+  parent: automationAccount
+  name: hybridWorkerGroupName
+  properties: {}
 }
 
 resource automationModule_Az_Accounts 'Microsoft.Automation/automationAccounts/modules@2020-01-13-preview' = {
@@ -1991,6 +2009,7 @@ resource automationJobSchedules_csvExports 'Microsoft.Automation/automationAccou
   parent: automationAccount
   name: item.exportJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: item.exportSchedule
     }
@@ -2009,6 +2028,7 @@ resource automationJobSchedules_csvParameterizedExports 'Microsoft.Automation/au
   parent: automationAccount
   name: item.exportJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: item.exportSchedule
     }
@@ -2028,6 +2048,7 @@ resource automationJobSchedules_csvIngests 'Microsoft.Automation/automationAccou
   parent: automationAccount
   name: item.ingestJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: item.ingestSchedule
     }
@@ -2049,6 +2070,7 @@ resource automationJobSchedules_remediationLogsIngests 'Microsoft.Automation/aut
   parent: automationAccount
   name: remediationLogsIngestJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: remediationLogsIngestScheduleName
     }
@@ -2070,6 +2092,7 @@ resource automationJobSchedules_recommendationsExports 'Microsoft.Automation/aut
   parent: automationAccount
   name: item.recommendationJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: recommendationsScheduleName
     }
@@ -2088,6 +2111,7 @@ resource automationJobSchedules_recommendationsIngests 'Microsoft.Automation/aut
   parent: automationAccount
   name: recommendationsIngestJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: recommendationsIngestScheduleName
     }
@@ -2106,6 +2130,7 @@ resource automationJobSchedules_recommendationsLogAnalyticsIngest 'Microsoft.Aut
   parent: automationAccount
   name: recommendationsLogAnalyticsIngestJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: recommendationsIngestScheduleName
     }
@@ -2124,6 +2149,7 @@ resource automationJobSchedules_suppressionsLogAnalyticsIngest 'Microsoft.Automa
   parent: automationAccount
   name: suppressionsLogAnalyticsIngestJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: suppressionsIngestScheduleName
     }
@@ -2142,6 +2168,7 @@ resource automationJobSchedules_recommendationsCleanUp 'Microsoft.Automation/aut
   parent: automationAccount
   name: recommendationsCleanUpJobId
   properties: {
+    runOn: enablePrivateNetworking ? (createPrivateInfrastructure ? privateWorkerGroup!.name : hybridWorkerGroupName) : null
     schedule: {
       name: recommendationsCleanUpScheduleName
     }
@@ -2165,6 +2192,93 @@ resource contributorRoleAssignmentGuid_resource 'Microsoft.Authorization/roleAss
   }
 }
 
+module monitorPrivateLink './monitor-private-link.bicep' = if (enablePrivateNetworking) {
+  name: 'aoe-monitor-private-link'
+  scope: resourceGroup(
+    enablePrivateNetworking ? split(monitorPrivateLinkScopeResourceId, '/')[2] : subscription().subscriptionId,
+    enablePrivateNetworking ? split(monitorPrivateLinkScopeResourceId, '/')[4] : resourceGroup().name
+  )
+  params: {
+    scopeName: last(split(monitorPrivateLinkScopeResourceId, '/'))
+    workspaceResourceId: resourceId(subscription().subscriptionId, logAnalyticsWorkspaceRG, 'Microsoft.OperationalInsights/workspaces', logAnalyticsWorkspaceName)
+    dataCollectionEndpointResourceId: dataCollectionEndpoint.id
+  }
+  dependsOn: [
+    logAnalyticsWorkspace
+  ]
+}
+
+var privateConnections = enablePrivateNetworking ? [
+  {
+    name: '${storageAccountName}-blob-pe'
+    resourceId: storageAccount.id
+    groupId: 'blob'
+    dnsZoneIds: [privateDnsZoneResourceIds.blob]
+  }
+  {
+    name: '${sqlServerName}-sql-pe'
+    resourceId: resourceId('Microsoft.Sql/servers', sqlServerName)
+    groupId: 'sqlServer'
+    dnsZoneIds: [privateDnsZoneResourceIds.sql]
+  }
+  {
+    name: '${automationAccountName}-worker-pe'
+    resourceId: automationAccount.id
+    groupId: 'DSCAndHybridWorker'
+    dnsZoneIds: [privateDnsZoneResourceIds.automation]
+  }
+  {
+    name: '${automationAccountName}-monitor-pe'
+    resourceId: monitorPrivateLinkScopeResourceId
+    groupId: 'azuremonitor'
+    dnsZoneIds: [
+      privateDnsZoneResourceIds.monitor
+      privateDnsZoneResourceIds.oms
+      privateDnsZoneResourceIds.ods
+      privateDnsZoneResourceIds.agentsvc
+      privateDnsZoneResourceIds.blob
+    ]
+  }
+] : []
+
+resource privateEndpoints 'Microsoft.Network/privateEndpoints@2023-11-01' = [for connection in privateConnections: {
+  name: connection.name
+  location: privateEndpointLocation
+  tags: resourceTags
+  properties: {
+    subnet: {
+      id: privateEndpointSubnetId
+    }
+    privateLinkServiceConnections: [
+      {
+        name: connection.name
+        properties: {
+          privateLinkServiceId: connection.resourceId
+          groupIds: [connection.groupId]
+        }
+      }
+    ]
+  }
+  dependsOn: [
+    sqlServer
+    monitorPrivateLink
+  ]
+}]
+
+resource privateDnsZoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2023-11-01' = [for (connection, i) in privateConnections: {
+  parent: privateEndpoints[i]
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [for (zoneId, j) in connection.dnsZoneIds: {
+      name: 'zone-${j}'
+      properties: {
+        privateDnsZoneId: zoneId
+      }
+    }]
+  }
+}]
+
 output automationPrincipalId string = reference(automationAccount.id, '2019-06-01', 'Full').identity.principalId
+output automationHybridServiceUrl string = automationAccount.properties.automationHybridServiceUrl
 output dceLogsIngestionEndpoint string = dataCollectionEndpoint.properties.logsIngestion.endpoint
 output dceResourceId string = dataCollectionEndpoint.id

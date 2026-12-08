@@ -3,7 +3,7 @@ title: Setup options
 description: This article describes advance scenarios for setting up or upgrading Azure optimization engine (AOE).
 author: flanakin
 ms.author: micflan
-ms.date: 06/21/2026
+ms.date: 12/08/2026
 ms.topic: concept-article
 ms.service: finops
 ms.subservice: finops-toolkit
@@ -71,7 +71,109 @@ When silently deploying AOE, which typically happens in automated continuous dep
 ```
 
 > [!NOTE]
-> When you deploy AOE with non-user identities (service principals), you must ensure you assign a system identity to the AOE SQL Server and grant it the `Directory Readers` role in Microsoft Entra ID. Follow the steps at [Microsoft Entra service principals with Azure SQL](https://aka.ms/sqlaadsetup).
+> For public deployments or deployments that reuse existing private infrastructure, SQL user creation uses `FROM EXTERNAL PROVIDER`. When deploying those configurations with non-user identities (service principals), assign a system identity to the AOE SQL Server and grant it the `Directory Readers` role in Microsoft Entra ID. Follow the steps at [Microsoft Entra service principals with Azure SQL](https://aka.ms/sqlaadsetup). Self-contained private deployment creates the Automation SQL user using its application client ID instead; this step doesn't require SQL Server directory-reader permissions.
+
+<br>
+
+## Deploy with private networking
+
+Use `EnablePrivateNetworking` when Azure Policy requires public service endpoints to be disabled. By default, this option creates all private infrastructure in the target resource group. The deployment without this option continues to use public service endpoints.
+
+Private mode:
+
+- Disables public network access on Storage, Azure SQL, the Automation account, and the data collection endpoint (DCE).
+- Disables public ingestion and queries on a newly created Log Analytics workspace.
+- Creates private endpoints for Blob Storage, SQL, Automation Hybrid Workers, and Azure Monitor Private Link Scope (AMPLS).
+- Associates the workspace and DCE with the AMPLS and registers private endpoint records in private DNS zones.
+- Routes all deployed runbook schedules to the Windows Hybrid Worker group.
+- Skips public IP discovery and SQL public firewall rules during database setup.
+
+### Create all private infrastructure
+
+From the AOE deployment directory, run:
+
+```powershell
+.\Deploy-AzureOptimizationEngine.ps1 -EnablePrivateNetworking
+```
+
+No existing VNet, subnet, DNS zones, AMPLS, Automation account, or worker group is required. The deployment creates:
+
+- A VNet with separate worker and private endpoint subnets.
+- Seven private DNS zones and links to the new VNet.
+- An AMPLS with private-only ingestion and query access.
+- Four private endpoints and their DNS zone groups.
+- A Windows Server 2022 VM without a public IP, an inbound-deny network security group, a Hybrid Worker group, worker registration, and the Hybrid Worker extension.
+- The exact worker module versions from `upgrade-manifest.json`.
+- A NAT gateway and one static public IP used **only for outbound connections**. There are no public inbound AOE service endpoints.
+
+The script initializes the SQL schema and DCRs through the new VM using Azure VM Run Command. Short-lived deployment credentials are passed as protected parameters, aren't saved in deployment state, and the setup command is removed afterwards. The worker identity doesn't receive additional Azure roles for setup. The deploying identity still needs permission to deploy resources, assign AOE roles, and administer its SQL database, plus permission to read the Automation managed identity's client ID in Microsoft Entra ID.
+
+The VNet defaults to `10.245.0.0/16`, with two `/24` subnets. Use `-PrivateNetworkAddressPrefix` to choose another IPv4 range large enough for both subnets. Use `-HybridWorkerVmSize` to change the default `Standard_B2s_v2` size. VM credentials are generated securely unless you supply `-HybridWorkerAdminPassword` as a secure string. The generated password isn't retained; use Azure VM password reset if interactive administration is needed.
+
+The deployment host can use public Cloud Shell or another authenticated PowerShell host; it doesn't need a route into the new VNet. Private access to workbooks and queries still requires a connected network. Peering, VPN connections, and integration with existing corporate DNS aren't created automatically.
+
+> [!IMPORTANT]
+> The Windows VM, NAT gateway, public IP, and private endpoints incur ongoing charges. Your policies must allow the outbound-only NAT public IP. If your organization requires centralized egress or shared Azure Monitor DNS, use the existing-infrastructure option instead of creating an isolated network.
+
+For silent deployment, add `"EnablePrivateNetworking": true` to the normal settings file. `PrivateNetworkAddressPrefix`, `HybridWorkerVmSize`, and `HybridWorkerGroupName` are optional. Don't supply existing resource IDs when creating a self-contained deployment.
+
+### Reuse existing customer infrastructure
+
+Supply `PrivateEndpointSubnetId`, `PrivateDnsZoneResourceIds`, `MonitorPrivateLinkScopeResourceId`, and `HybridWorkerGroupName` together to reuse existing infrastructure. In this mode, prepare:
+
+1. An Automation account with a healthy, extension-based **Windows Hybrid Worker** group. Use that account's name when deploying AOE. Install the PowerShell module versions listed in `upgrade-manifest.json` on each worker; Automation account module imports don't install modules on the worker. AOE uses Automation asset cmdlets such as `Get-AutomationVariable`, so installing PowerShell alone on a Linux worker isn't sufficient.
+2. A subnet with enough addresses for the private endpoints, including the multiple addresses required by Azure Monitor. The deployment uses the VNet's region for private endpoints, independently of the AOE resources' region.
+3. An AMPLS selected with your network administrator. AOE adds associations and a private endpoint but doesn't change the existing scope's access modes.
+4. The private DNS zones below, already linked to the worker and deployment networks, or reachable through your DNS forwarding configuration.
+5. A deployment host with private connectivity, such as a connected VM, self-hosted runner, or network-integrated Cloud Shell. This requirement applies only when reusing infrastructure: SQL initialization runs on that host.
+6. Permission to deploy AOE, assign its roles, join the subnet, associate resources with the AMPLS, and attach the private DNS zones. Resources in other resource groups or subscriptions require permissions at those scopes too.
+
+Use a dedicated worker with a consistent module set. Check `Get-Module -ListAvailable Az.Accounts` and avoid mixing the pinned AOE modules with incompatible dependency versions.
+
+If reusing a Log Analytics workspace, disable its public ingestion and query access before deployment and use its region as `TargetLocation` so the DCE and workspace regions match. The script checks these settings and doesn't change a shared workspace automatically. Disabling access can affect other applications, so coordinate the change with the workspace owner.
+
+> [!IMPORTANT]
+> Private endpoints don't remove outbound dependencies. Allow the worker and deployment host to reach Microsoft Entra ID, Azure Resource Manager, Microsoft Graph, and any package or artifact sources required by AOE. Hybrid Workers must resolve the normal service hostnames to the private endpoint addresses.
+>
+> Azure Automation Private Link is supported in Azure Commercial and Azure US Government. Private mode rejects other clouds. Use the private DNS zone names for your target cloud.
+
+#### Deploy from the connected host
+
+The following example uses Azure Commercial DNS zone names. Replace the resource identifiers and names with your existing infrastructure. Keep all AOE deployment scripts, Bicep modules, and the upgrade manifest from the same version together.
+
+```powershell
+$dnsRoot = "/subscriptions/<network-subscription-id>/resourceGroups/<dns-resource-group>/providers/Microsoft.Network/privateDnsZones"
+$zones = @{
+    blob       = "$dnsRoot/privatelink.blob.core.windows.net"
+    sql        = "$dnsRoot/privatelink.database.windows.net"
+    automation = "$dnsRoot/privatelink.azure-automation.net"
+    monitor    = "$dnsRoot/privatelink.monitor.azure.com"
+    oms        = "$dnsRoot/privatelink.oms.opinsights.azure.com"
+    ods        = "$dnsRoot/privatelink.ods.opinsights.azure.com"
+    agentsvc   = "$dnsRoot/privatelink.agentsvc.azure-automation.net"
+}
+
+.\Deploy-AzureOptimizationEngine.ps1 `
+    -EnablePrivateNetworking `
+    -PrivateEndpointSubnetId "/subscriptions/<network-subscription-id>/resourceGroups/<network-resource-group>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<private-endpoints-subnet>" `
+    -PrivateDnsZoneResourceIds $zones `
+    -MonitorPrivateLinkScopeResourceId "/subscriptions/<monitor-subscription-id>/resourceGroups/<monitor-resource-group>/providers/Microsoft.Insights/privateLinkScopes/<scope>" `
+    -HybridWorkerGroupName "<existing-worker-group>"
+```
+
+Select the resource group and Automation account containing the existing worker group. For silent deployment, use `NamePrefix: "EmptyNamePrefix"` and provide explicit resource names so the script doesn't replace the existing Automation account name.
+
+You can also put `EnablePrivateNetworking` (a JSON boolean), `PrivateEndpointSubnetId`, `PrivateDnsZoneResourceIds` (an object with the seven keys above), `MonitorPrivateLinkScopeResourceId`, and `HybridWorkerGroupName` in the silent deployment settings. Explicit command-line parameters take precedence. Saved deployment state preserves these settings for subsequent runs.
+
+### Validate and upgrade
+
+Check that all four private endpoint connections are approved and that the worker resolves Blob Storage, SQL, Automation, and Monitor endpoints to private IP addresses. Run an export and an ingestion runbook on the selected worker group, then check for blobs, SQL data, and Log Analytics records. Deployment success alone doesn't verify data collection.
+
+For private partial upgrades, use `DoPartialUpgrade` with the same private settings. The script requires the infrastructure to be private already and checks that existing AOE schedule associations use the selected group. New associations also use that group. Use a full private deployment to establish private infrastructure first.
+
+An ingestion configuration failure stops private deployment rather than reporting completion. Existing public SQL firewall rules aren't deleted automatically, but public SQL network access is disabled. No policy exemptions are created.
+
+For more information, see [Azure Automation Private Link](/azure/automation/how-to/private-link-security) and [Azure Monitor Private Link configuration](/azure/azure-monitor/fundamentals/private-link-configure).
 
 <br>
 

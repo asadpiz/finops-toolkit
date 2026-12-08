@@ -37,6 +37,32 @@ The object ID of the SQL Admin principal. Required only if the principal type is
 .PARAMETER EnableDefaultTelemetry
 A boolean to indicate if the default telemetry should be enabled. Default is true.
 
+.PARAMETER EnablePrivateNetworking
+Disable public data-plane access and create networking and a configured Windows Hybrid Worker in the target resource group.
+Supply the existing-infrastructure parameters together to reuse customer networking instead.
+
+.PARAMETER PrivateEndpointSubnetId
+The resource ID of the existing subnet where private endpoints will be created.
+
+.PARAMETER PrivateDnsZoneResourceIds
+Existing private DNS zone resource IDs keyed by blob, sql, automation, monitor, oms, ods, and agentsvc.
+The zones must already resolve from the deployment host and Hybrid Worker network.
+
+.PARAMETER MonitorPrivateLinkScopeResourceId
+The resource ID of the existing Azure Monitor Private Link Scope to associate with the workspace and DCE.
+
+.PARAMETER HybridWorkerGroupName
+The Hybrid Worker group name. Defaults to a new group when creating private infrastructure.
+
+.PARAMETER PrivateNetworkAddressPrefix
+IPv4 address space for the new VNet. Defaults to 10.245.0.0/16 and must accommodate two /24 subnets.
+
+.PARAMETER HybridWorkerVmSize
+Size of the new Windows worker VM. Defaults to Standard_B2s_v2.
+
+.PARAMETER HybridWorkerAdminPassword
+Optional secure administrator password for a new worker. Generated automatically if omitted and never saved in deployment state.
+
 .EXAMPLE
 .\Deploy-AzureOptimizationEngine.ps1
 
@@ -84,8 +110,73 @@ param (
     [string] $SqlAdminPrincipalObjectId,
 
     [Parameter(Mandatory = $false)]
-    [bool] $EnableDefaultTelemetry = $true
+    [bool] $EnableDefaultTelemetry = $true,
+
+    [Parameter(Mandatory = $false)]
+    [switch] $EnablePrivateNetworking,
+
+    [Parameter(Mandatory = $false)]
+    [string] $PrivateEndpointSubnetId,
+
+    [Parameter(Mandatory = $false)]
+    [hashtable] $PrivateDnsZoneResourceIds = @{},
+
+    [Parameter(Mandatory = $false)]
+    [string] $MonitorPrivateLinkScopeResourceId,
+
+    [Parameter(Mandatory = $false)]
+    [string] $HybridWorkerGroupName,
+
+    [string] $PrivateNetworkAddressPrefix = "10.245.0.0/16",
+
+    [string] $HybridWorkerVmSize = "Standard_B2s_v2",
+
+    [securestring] $HybridWorkerAdminPassword
 )
+
+function Assert-PrivateNetworkingSettings
+{
+    param (
+        [string] $AzureEnvironment,
+        [string] $PrivateEndpointSubnetId,
+        [hashtable] $PrivateDnsZoneResourceIds,
+        [string] $MonitorPrivateLinkScopeResourceId,
+        [string] $HybridWorkerGroupName
+    )
+
+    if ($AzureEnvironment -notin @("AzureCloud", "AzureUSGovernment"))
+    {
+        throw "Private networking requires AzureCloud or AzureUSGovernment. Azure Automation Private Link is not available in other clouds."
+    }
+    if ([string]::IsNullOrWhiteSpace($PrivateEndpointSubnetId))
+    {
+        if ($MonitorPrivateLinkScopeResourceId -or $PrivateDnsZoneResourceIds.Count -gt 0)
+        {
+            throw "Supply PrivateEndpointSubnetId and all existing-infrastructure settings together, or omit them to create private infrastructure."
+        }
+        return
+    }
+    if ($PrivateEndpointSubnetId -notmatch "^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft.Network/virtualNetworks/[^/]+/subnets/[^/]+$")
+    {
+        throw "PrivateEndpointSubnetId must be the resource ID of an existing virtual network subnet."
+    }
+    if ($MonitorPrivateLinkScopeResourceId -notmatch "^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft.Insights/privateLinkScopes/[^/]+$")
+    {
+        throw "MonitorPrivateLinkScopeResourceId must be the resource ID of an existing Azure Monitor Private Link Scope."
+    }
+    if ([string]::IsNullOrWhiteSpace($HybridWorkerGroupName))
+    {
+        throw "HybridWorkerGroupName is required for private networking. Cloud sandbox jobs cannot reach private endpoints."
+    }
+    foreach ($zone in @("blob", "sql", "automation", "monitor", "oms", "ods", "agentsvc"))
+    {
+        if ($PrivateDnsZoneResourceIds[$zone] -isnot [string] -or
+            $PrivateDnsZoneResourceIds[$zone] -notmatch "^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft.Network/privateDnsZones/[^/]+$")
+        {
+            throw "PrivateDnsZoneResourceIds.$zone must be the resource ID of an existing private DNS zone."
+        }
+    }
+}
 
 function ConvertTo-Hashtable
 {
@@ -245,10 +336,30 @@ if ((Test-Path -Path $lastDeploymentStatePath) -and !$silentDeploy)
     {
         foreach ($property in $depOptions.PSObject.Properties)
         {
-            $deploymentOptions[$property.Name] = $property.Value
+            $deploymentOptions[$property.Name] = ConvertTo-Hashtable -InputObject $property.Value
         }
     }
 }
+
+$networkingSettingNames = @("EnablePrivateNetworking", "PrivateEndpointSubnetId", "PrivateDnsZoneResourceIds", "MonitorPrivateLinkScopeResourceId", "HybridWorkerGroupName", "PrivateNetworkAddressPrefix", "HybridWorkerVmSize")
+foreach ($settingName in $networkingSettingNames)
+{
+    if (-not($PSBoundParameters.ContainsKey($settingName)) -and $deploymentOptions.ContainsKey($settingName))
+    {
+        Set-Variable -Name $settingName -Value $deploymentOptions[$settingName]
+    }
+}
+if ($EnablePrivateNetworking)
+{
+    Assert-PrivateNetworkingSettings -AzureEnvironment $AzureEnvironment -PrivateEndpointSubnetId $PrivateEndpointSubnetId `
+        -PrivateDnsZoneResourceIds $PrivateDnsZoneResourceIds -MonitorPrivateLinkScopeResourceId $MonitorPrivateLinkScopeResourceId `
+        -HybridWorkerGroupName $HybridWorkerGroupName
+}
+foreach ($settingName in $networkingSettingNames)
+{
+    $deploymentOptions[$settingName] = Get-Variable -Name $settingName -ValueOnly
+}
+$deploymentOptions["EnablePrivateNetworking"] = [bool]$EnablePrivateNetworking
 
 $GitHubOriginalUri = "https://microsoft.github.io/finops-toolkit/deploy/optimization-engine/latest/azuredeploy.bicep"
 
@@ -660,7 +771,14 @@ else
     {
         if ($upgrading -and $null -ne $sa)
         {
-            $containers = Get-AzStorageContainer -Context $sa.Context
+            if ($EnablePrivateNetworking)
+            {
+                $containers = Get-AzRmStorageContainer -ResourceGroupName $resourceGroupName -StorageAccountName $storageAccountName
+            }
+            else
+            {
+                $containers = Get-AzStorageContainer -Context $sa.Context
+            }
         }
         else
         {
@@ -706,6 +824,69 @@ else
     else
     {
         $upgrading = $false
+    }
+}
+#endregion
+
+#region Private networking prerequisites
+$privateEndpointLocation = $targetLocation
+$createPrivateInfrastructure = $EnablePrivateNetworking -and [string]::IsNullOrWhiteSpace($PrivateEndpointSubnetId)
+if ($EnablePrivateNetworking)
+{
+    if ($createPrivateInfrastructure)
+    {
+        if ([string]::IsNullOrWhiteSpace($HybridWorkerGroupName))
+        {
+            $HybridWorkerGroupName = "$automationAccountName-workers"
+            $deploymentOptions["HybridWorkerGroupName"] = $HybridWorkerGroupName
+        }
+        $privateWorkerVmName = "$automationAccountName-worker"
+    }
+    else
+    {
+        $workerGroup = Get-AzAutomationHybridWorkerGroup -ResourceGroupName $resourceGroupName `
+            -AutomationAccountName $automationAccountName -Name $HybridWorkerGroupName -ErrorAction Stop
+        if ($null -eq $workerGroup)
+        {
+            throw "Hybrid Worker group $HybridWorkerGroupName must already exist in $automationAccountName."
+        }
+        $virtualNetworkId = $PrivateEndpointSubnetId -replace "/subnets/[^/]+$", ""
+        $privateEndpointLocation = (Get-AzResource -ResourceId $virtualNetworkId -ErrorAction Stop).Location
+        Get-AzResource -ResourceId $PrivateEndpointSubnetId -ErrorAction Stop | Out-Null
+        Get-AzResource -ResourceId $MonitorPrivateLinkScopeResourceId -ErrorAction Stop | Out-Null
+        foreach ($zoneId in $PrivateDnsZoneResourceIds.Values)
+        {
+            Get-AzResource -ResourceId $zoneId -ErrorAction Stop | Out-Null
+        }
+    }
+
+    if ($logAnalyticsReuse -or $upgrading)
+    {
+        $privateWorkspace = Get-AzOperationalInsightsWorkspace -ResourceGroupName $laWorkspaceResourceGroup -Name $laWorkspaceName -ErrorAction Stop
+        if ($privateWorkspace.PublicNetworkAccessForIngestion -ne "Disabled" -or $privateWorkspace.PublicNetworkAccessForQuery -ne "Disabled")
+        {
+            throw "The existing workspace must have public ingestion and query access disabled before using private networking. Shared workspace settings are not changed automatically."
+        }
+        if ($privateWorkspace.Location -ne $targetLocation)
+        {
+            throw "Private deployment requires the DCE and workspace in the same region. Set TargetLocation to $($privateWorkspace.Location)."
+        }
+    }
+    if ($upgrading)
+    {
+        $automationResourceId = "/subscriptions/$subscriptionId/resourceGroups/$resourceGroupName/providers/Microsoft.Automation/automationAccounts/$automationAccountName"
+        $privateAutomation = Get-AzResource -ResourceId $automationResourceId -ExpandProperties -ErrorAction Stop
+        $privateDce = Get-AzDataCollectionEndpoint -ResourceGroupName $resourceGroupName -Name "$automationAccountName-dce" -ErrorAction Stop
+        if ($sa.PublicNetworkAccess -ne "Disabled" -or $sql.PublicNetworkAccess -ne "Disabled" -or
+            $privateAutomation.Properties.publicNetworkAccess -ne $false -or $privateDce.NetworkAclsPublicNetworkAccess -ne "Disabled")
+        {
+            throw "Private infrastructure must be deployed before a private partial upgrade. Run a full deployment with EnablePrivateNetworking first."
+        }
+        $privateSchedules = Get-AzAutomationScheduledRunbook -ResourceGroupName $resourceGroupName -AutomationAccountName $automationAccountName
+        if ($privateSchedules | Where-Object { $_.ScheduleName.StartsWith("AzureOptimization") -and $_.HybridWorker -ne $HybridWorkerGroupName })
+        {
+            throw "Existing AOE schedules must target $HybridWorkerGroupName before a private partial upgrade. Use Reset-AutomationSchedules.ps1 to update them."
+        }
     }
 }
 #endregion
@@ -767,6 +948,34 @@ if ("Y", "y" -contains $continueInput)
         }
 
         Write-Host "Deploying Azure Optimization Engine resources..." -ForegroundColor Green
+        $privateDeploymentParameters = @{}
+        if ($EnablePrivateNetworking)
+        {
+            $privateDeploymentParameters = @{
+                enablePrivateNetworking = $true
+                privateEndpointSubnetId = $PrivateEndpointSubnetId
+                privateEndpointLocation = $privateEndpointLocation
+                privateDnsZoneResourceIds = $PrivateDnsZoneResourceIds
+                monitorPrivateLinkScopeResourceId = $MonitorPrivateLinkScopeResourceId
+                hybridWorkerGroupName = $HybridWorkerGroupName
+            }
+            if ($createPrivateInfrastructure)
+            {
+                $privateDeploymentParameters.privateNetworkAddressPrefix = $PrivateNetworkAddressPrefix
+                $privateDeploymentParameters.hybridWorkerVmSize = $HybridWorkerVmSize
+                $existingWorkerVm = Get-AzResource -ResourceGroupName $resourceGroupName -ResourceType Microsoft.Compute/virtualMachines `
+                    -Name $privateWorkerVmName -ErrorAction SilentlyContinue
+                $privateDeploymentParameters.hybridWorkerVmAlreadyExists = $null -ne $existingWorkerVm
+                if ($null -eq $existingWorkerVm)
+                {
+                    if ($null -eq $HybridWorkerAdminPassword)
+                    {
+                        $HybridWorkerAdminPassword = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString("N")) -AsPlainText -Force
+                    }
+                    $privateDeploymentParameters.hybridWorkerAdminPassword = $HybridWorkerAdminPassword
+                }
+            }
+        }
         $deploymentTries = 0
         $maxDeploymentTries = 2
         $deploymentSucceeded = $false
@@ -781,6 +990,7 @@ if ("Y", "y" -contains $continueInput)
                     -storageAccountName $storageAccountName -automationAccountName $automationAccountName -sqlServerAlreadyExists $sqlServerAlreadyExists `
                     -sqlServerName $sqlServerName -sqlDatabaseName $sqlDatabaseName -cloudEnvironment $AzureEnvironment `
                     -userPrincipalName $userPrincipalName -userObjectId $userObjectId -sqlAdminPrincipalType $SqlAdminPrincipalType `
+                    @privateDeploymentParameters `
                     -resourceTags $ResourceTags -enableDefaultTelemetry $EnableDefaultTelemetry -WarningAction SilentlyContinue
                 $deploymentSucceeded = $true
             }
@@ -813,7 +1023,15 @@ if ("Y", "y" -contains $continueInput)
         {
             if (-not($container -in $containers.Name))
             {
-                New-AzStorageContainer -Name $container -Context $sa.Context -Permission Off | Out-Null
+                if ($EnablePrivateNetworking)
+                {
+                    New-AzRmStorageContainer -ResourceGroupName $resourceGroupName -StorageAccountName $storageAccountName `
+                        -Name $container -PublicAccess None | Out-Null
+                }
+                else
+                {
+                    New-AzStorageContainer -Name $container -Context $sa.Context -Permission Off | Out-Null
+                }
                 Write-Host "$container container created."
             }
         }
@@ -893,6 +1111,13 @@ if ("Y", "y" -contains $continueInput)
         if ($allScheduledRunbooks | Where-Object { $_.RunbookName.StartsWith("Remediate") })
         {
             $remediateHybridWorkerOption = ($allScheduledRunbooks | Where-Object { $_.RunbookName.StartsWith("Remediate") })[0].HybridWorker
+        }
+        if ($EnablePrivateNetworking)
+        {
+            $exportHybridWorkerOption = $HybridWorkerGroupName
+            $ingestHybridWorkerOption = $HybridWorkerGroupName
+            $recommendHybridWorkerOption = $HybridWorkerGroupName
+            $remediateHybridWorkerOption = $HybridWorkerGroupName
         }
 
         $hybridWorkerOption = "None"
@@ -1129,6 +1354,10 @@ if ("Y", "y" -contains $continueInput)
     $dce = Get-AzDataCollectionEndpoint -ResourceGroupName $ResourceGroupName -Name $dceName -ErrorAction SilentlyContinue
     if ($null -eq $dce)
     {
+        if ($EnablePrivateNetworking)
+        {
+            throw "The private Data Collection Endpoint is missing. Run a full private deployment to create it and its Private Link association."
+        }
         Write-Host "Creating Data Collection Endpoint $dceName..." -ForegroundColor Green
         $dce = New-AzDataCollectionEndpoint -ResourceGroupName $ResourceGroupName -Name $dceName -Location $targetLocation `
             -Tag $resourceTags -NetworkAclsPublicNetworkAccess Enabled
@@ -1233,7 +1462,7 @@ if ("Y", "y" -contains $continueInput)
     }
 
     #region Open SQL Server firewall rule
-    if (-not($sqlServerName -like "*.database.*"))
+    if (-not($EnablePrivateNetworking) -and -not($sqlServerName -like "*.database.*"))
     {
         $myPublicIp = (Invoke-WebRequest -Uri "https://ifconfig.me/ip").Content.Trim()
         if (-not($myPublicIp -like "*.*.*.*"))
@@ -1262,178 +1491,66 @@ if ("Y", "y" -contains $continueInput)
     {
         $sqlServerEndpoint = $sqlServerName
     }
-    $databaseName = $sqlDatabaseName
-    $SqlTimeout = 60
-    $tries = 0
-    $connectionSuccess = $false
-    do
+    if ($createPrivateInfrastructure)
     {
-        $tries++
+        .\Invoke-PrivateDeploymentSetup.ps1 -ResourceGroupName $resourceGroupName -VmName $privateWorkerVmName `
+            -Location $targetLocation -AutomationAccountName $automationAccountName -AutomationPrincipalId $spnId `
+            -WorkspaceName $laWorkspaceName -WorkspaceResourceGroupName $laWorkspaceResourceGroup `
+            -SqlServerEndpoint $sqlServerEndpoint -SqlDatabaseName $sqlDatabaseName -CloudEnvironment $AzureEnvironment
+    }
+    else
+    {
         try
         {
-
-            $azureSqlDomain = $cloudDetails.SqlDatabaseDnsSuffix.Substring(1)
-            $dbToken = (Get-AzAccessToken -ResourceUrl "https://$azureSqlDomain/" -AsSecureString).Token | ConvertFrom-SecureString -AsPlainText
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $createTableQuery = Get-Content -Path "./model/loganalyticsingestcontrol-table.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $createTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $initTableQuery = Get-Content -Path "./model/loganalyticsingestcontrol-initialize.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $initTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $upgradeTableQuery = Get-Content -Path "./model/loganalyticsingestcontrol-upgrade.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $upgradeTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $createTableQuery = Get-Content -Path "./model/sqlserveringestcontrol-table.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $createTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $initTableQuery = Get-Content -Path "./model/sqlserveringestcontrol-initialize.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $initTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $createTableQuery = Get-Content -Path "./model/recommendations-table.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $createTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $createTableQuery = Get-Content -Path "./model/recommendations-sp.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $createTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-            $Conn.AccessToken = $dbToken
-            $Conn.Open()
-
-            $createTableQuery = Get-Content -Path "./model/filters-table.sql"
-            $Cmd = New-Object system.Data.SqlClient.SqlCommand
-            $Cmd.Connection = $Conn
-            $Cmd.CommandTimeout = $SqlTimeout
-            $Cmd.CommandText = $createTableQuery
-            $Cmd.ExecuteReader()
-            $Conn.Close()
-
-            if ($spnId)
-            {
-                $Conn = New-Object System.Data.SqlClient.SqlConnection("Server=tcp:$sqlServerEndpoint,1433;Database=$databaseName;Encrypt=True;Connection Timeout=$SqlTimeout;")
-                $Conn.AccessToken = $dbToken
-                $Conn.Open()
-
-                $createUserQuery = (Get-Content -Path "./model/automation-user.sql").Replace("<automation-account-name>", $automationAccountName)
-                $Cmd = New-Object system.Data.SqlClient.SqlCommand
-                $Cmd.Connection = $Conn
-                $Cmd.CommandTimeout = $SqlTimeout
-                $Cmd.CommandText = $createUserQuery
-                $Cmd.ExecuteReader()
-                $Conn.Close()
-            }
+            $databaseParameters = @{ SqlServerEndpoint = $sqlServerEndpoint; SqlDatabaseName = $sqlDatabaseName }
+            if ($spnId) { $databaseParameters.AutomationAccountName = $automationAccountName }
             else
             {
-                Write-Host "Automation Account does not have a system-assigned identity. Please, create a SQL user for the identity used by AOE with db_datareader and db_datawriter roles on the $databaseName database." -ForegroundColor Yellow
-                Write-Host "You can use the T-SQL script in model/automation-user.sql as a template, replacing <automation-account-name> with the name of the AOE Managed Identity." -ForegroundColor Yellow
+                Write-Warning "Create a SQL user for the AOE managed identity with db_datareader and db_datawriter roles using model/automation-user.sql."
             }
-
-            $connectionSuccess = $true
+            .\Initialize-OptimizationDatabase.ps1 @databaseParameters
         }
         catch
         {
-            Write-Host "Failed to contact SQL at try $tries." -ForegroundColor Yellow
-            Write-Host $Error[0] -ForegroundColor Yellow
-            Start-Sleep -Seconds ($tries * 20)
+            if (-not($EnablePrivateNetworking) -and -not($sqlServerName -like "*.database.*"))
+            {
+                Write-Host "Deleting temporary SQL Server firewall rule..." -ForegroundColor Green
+                Remove-AzSqlServerFirewallRule -FirewallRuleName $tempFirewallRuleName -ResourceGroupName $resourceGroupName -ServerName $sqlServerName -ErrorAction Continue | Out-Null
+            }
+            throw
         }
-    } while (-not($connectionSuccess) -and $tries -lt 3)
-
-    if (-not($connectionSuccess))
-    {
-        if (-not($sqlServerName -like "*.database.*"))
-        {
-            Write-Host "Deleting temporary SQL Server firewall rule..." -ForegroundColor Green
-            Remove-AzSqlServerFirewallRule -FirewallRuleName $tempFirewallRuleName -ResourceGroupName $resourceGroupName -ServerName $sqlServerName -ErrorAction Continue | Out-Null
-        }
-        throw "Could not establish connection to SQL."
     }
     #endregion
 
     #region DCR-based ingestion setup
     Write-Host "Setting up Log Analytics custom tables and Data Collection Rules for DCR-based ingestion..." -ForegroundColor Green
-    try
+    if (-not $createPrivateInfrastructure)
     {
-        .\Setup-LogAnalyticsTablesAndDCRs.ps1 `
-            -ResourceGroupName $resourceGroupName `
-            -AutomationAccountName $automationAccountName `
-            -WorkspaceName $laWorkspaceName `
-            -WorkspaceResourceGroupName $laWorkspaceResourceGroup `
-            -SqlServerName $sqlServerName `
-            -SqlDatabaseName $sqlDatabaseName `
-            -CloudEnvironment $cloudEnvironment
-    }
-    catch
-    {
-        Write-Host "Could not complete the Log Analytics tables and DCR setup: $($_.Exception.Message)" -ForegroundColor Yellow
-        Write-Host "You can re-run Setup-LogAnalyticsTablesAndDCRs.ps1 manually after resolving the issue." -ForegroundColor Yellow
+        try
+        {
+            .\Setup-LogAnalyticsTablesAndDCRs.ps1 `
+                -ResourceGroupName $resourceGroupName `
+                -AutomationAccountName $automationAccountName `
+                -WorkspaceName $laWorkspaceName `
+                -WorkspaceResourceGroupName $laWorkspaceResourceGroup `
+                -SqlServerName $sqlServerName `
+                -SqlDatabaseName $sqlDatabaseName `
+                -CloudEnvironment $AzureEnvironment
+        }
+        catch
+        {
+            if ($EnablePrivateNetworking)
+            {
+                throw "Private deployment could not configure Log Analytics tables and DCRs: $($_.Exception.Message)"
+            }
+            Write-Host "Could not complete the Log Analytics tables and DCR setup: $($_.Exception.Message)" -ForegroundColor Yellow
+            Write-Host "You can re-run Setup-LogAnalyticsTablesAndDCRs.ps1 manually after resolving the issue." -ForegroundColor Yellow
+        }
     }
     #endregion
 
     #region Close SQL Server firewall rule
-    if (-not($sqlServerName -like "*.database.*"))
+    if (-not($EnablePrivateNetworking) -and -not($sqlServerName -like "*.database.*"))
     {
         Write-Host "Deleting temporary SQL Server firewall rule..." -ForegroundColor Green
         Remove-AzSqlServerFirewallRule -FirewallRuleName $tempFirewallRuleName -ResourceGroupName $resourceGroupName -ServerName $sqlServerName -ErrorAction Continue | Out-Null

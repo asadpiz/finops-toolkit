@@ -8,6 +8,38 @@
       {
         "source": "azuredeploy-nested.bicep",
         "destination": "azuredeploy-nested.bicep"
+      },
+      {
+        "source": "monitor-private-link.bicep",
+        "destination": "monitor-private-link.bicep"
+      },
+      {
+        "source": "private-network.bicep",
+        "destination": "private-network.bicep"
+      },
+      {
+        "source": "private-worker.bicep",
+        "destination": "private-worker.bicep"
+      },
+      {
+        "source": "Initialize-HybridWorker.ps1",
+        "destination": "Initialize-HybridWorker.ps1"
+      },
+      {
+        "source": "upgrade-manifest.json",
+        "destination": "upgrade-manifest.json"
+      },
+      {
+        "source": "Initialize-OptimizationDatabase.ps1",
+        "destination": "Initialize-OptimizationDatabase.ps1"
+      },
+      {
+        "source": "Initialize-PrivateDeployment.ps1",
+        "destination": "Initialize-PrivateDeployment.ps1"
+      },
+      {
+        "source": "Invoke-PrivateDeploymentSetup.ps1",
+        "destination": "Invoke-PrivateDeploymentSetup.ps1"
       }
     ],
     "directories": [
