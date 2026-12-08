@@ -117,6 +117,28 @@ The deployment host can use public Cloud Shell or another authenticated PowerShe
 
 For silent deployment, add `"EnablePrivateNetworking": true` to the normal settings file. `PrivateNetworkAddressPrefix`, `HybridWorkerVmSize`, and `HybridWorkerGroupName` are optional. Don't supply existing resource IDs when creating a self-contained deployment.
 
+### Deploy from Cloud Shell with Azure CLI
+
+If Azure CLI authentication works but Az PowerShell token acquisition times out, run the CLI launcher from the complete private AOE source directory:
+
+```bash
+python3 ./deploy_azure_optimization_engine.py \
+    --subscription "<subscription-id>" \
+    --resource-group "rg-aoe-private" \
+    --name-prefix "aoecustomer123" \
+    --location "swedencentral"
+```
+
+This example uses Bash continuation syntax. In PowerShell Cloud Shell, use one line. The prefix must be 3-21 lowercase letters or digits and produce globally available Storage and SQL names. The launcher always creates self-contained private infrastructure, initializes SQL and DCRs through the Windows worker, and deploys the workbooks. Use `--skip-workbooks` to omit the workbooks.
+
+Only Python 3, Azure CLI, and CLI Bicep support are needed on the deployment host. The launcher uses CLI tokens for Azure Resource Manager, Microsoft Graph, and SQL, and checks all three audiences before creating resources. The existing pinned PowerShell setup and runtime modules run on the Windows VM, not in Cloud Shell. Credentials are sent to the CLI over stdin and to the worker in protected Run Command parameters; no token files are created.
+
+Use `--workspace-name`, `--sql-database-name`, `--address-prefix`, and `--worker-vm-size` to override defaults. By default, the SQL administrator is the signed-in CLI user; supply `--sql-admin-name` and `--sql-admin-object-id` together to select an explicit administrator in the target tenant. This doesn't remove other Microsoft Graph authentication requirements.
+
+If infrastructure creation succeeded but setup was interrupted, rerun with the original naming and location arguments plus `--setup-only`. This resumes SQL/DCR initialization and workbooks without redeploying infrastructure. It requires the already provisioned self-contained private resources, verifies private service settings and worker schedule associations, and doesn't upgrade runbooks. Existing-infrastructure reuse, partial upgrades, optional directory-wide roles, and billing permission configuration remain separate workflows.
+
+Azure CLI can also use Cloud Shell's portal token broker. If CLI token requests time out too, REST alone won't fix authentication. Refresh Cloud Shell or use an explicit Azure CLI sign-in or another deployment host approved by your tenant.
+
 ### Reuse existing customer infrastructure
 
 Supply `PrivateEndpointSubnetId`, `PrivateDnsZoneResourceIds`, `MonitorPrivateLinkScopeResourceId`, and `HybridWorkerGroupName` together to reuse existing infrastructure. In this mode, prepare:

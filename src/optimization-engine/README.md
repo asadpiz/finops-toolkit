@@ -10,6 +10,7 @@ On this page:
   - [Data and setup flows](#data-and-setup-flows)
 - [📋 Requirements](#-requirements)
 - [➕ Deployment instructions](#-deployment-instructions)
+  - [Deploy from Cloud Shell with Azure CLI](#deploy-from-cloud-shell-with-azure-cli)
   - [Self-contained private deployment](#self-contained-private-deployment)
 - [🛫 Get started with AOE](#-get-started-with-aoe)
 
@@ -21,7 +22,7 @@ The diagram shows a **self-contained private deployment** using `-EnablePrivateN
 
 ```mermaid
 flowchart TB
-    deployer["Deployment host<br/>Cloud Shell or authenticated PowerShell"]
+    deployer["Deployment host<br/>Cloud Shell: Azure CLI or PowerShell"]
     arm["Azure Resource Manager<br/>Deployment control plane"]
     dependencies["Outbound dependencies<br/>Microsoft Entra ID, Microsoft Graph, Azure APIs<br/>PowerShell Gallery and deployment artifacts"]
     clients["Report and query clients<br/>Existing private connectivity required"]
@@ -170,6 +171,42 @@ If you are working on a branch other than `main` and need to test the AOE deploy
 
 .\Deploy-AzureOptimizationEngine.ps1 -TemplateUri "https://raw.githubusercontent.com/helderpinto/finops-toolkit-hp-fork/features/aoe/src/optimization-engine/azuredeploy.bicep"
 ```
+
+### Deploy from Cloud Shell with Azure CLI
+
+If Az PowerShell can't obtain tokens in Cloud Shell but `az` commands succeed, use the [Azure CLI launcher](./deploy_azure_optimization_engine.py). It requires Python 3, Azure CLI, and Bicep support in the CLI, all available in Cloud Shell. **No local PowerShell or Az modules are required.** Run it from this directory in the private repository:
+
+```bash
+python3 ./deploy_azure_optimization_engine.py \
+    --subscription "<subscription-id>" \
+    --resource-group "rg-aoe-private" \
+    --name-prefix "aoecustomer123" \
+    --location "swedencentral"
+```
+
+The multiline example uses Bash. In PowerShell Cloud Shell, run the same command on one line. The prefix must contain 3-21 lowercase letters or digits and be unique enough for Storage and SQL names. The launcher creates `<prefix>-auto`, `<prefix>sa`, `<prefix>-sql`, `<prefix>-la`, and the `azureoptimization` database in the target resource group.
+
+The launcher uses your current Azure CLI login and checks Azure Resource Manager, Microsoft Graph, and SQL token acquisition **before creating resources**. It always deploys self-contained private infrastructure, then:
+
+1. Creates the VNet, private endpoints, DNS zones, AMPLS, outbound NAT, and configured Windows Hybrid Worker using the same Bicep templates as the PowerShell deployment.
+2. Grants the Automation identity Storage Blob Data Contributor and sets the deployment-date variable.
+3. Initializes the SQL model, Log Analytics tables, DCRs, ingestion mappings, and Monitoring Metrics Publisher role through the Windows worker.
+4. Deploys the workbooks and reports success only after all selected steps succeed.
+
+Existing worker setup and runtime scripts still use PowerShell **on the Windows VM**, with their pinned modules installed automatically. Cloud Shell uses only Python's standard library and `az` commands. Passwords and deployment tokens are passed to Azure CLI over stdin, not command-line arguments or token files. Worker setup receives tokens as protected Run Command parameters, and the temporary command is removed afterwards.
+
+Useful options:
+
+- `--workspace-name` and `--sql-database-name` override the generated workspace and database names.
+- `--address-prefix` and `--worker-vm-size` override the default network range and VM size.
+- `--template-base-uri` selects the HTTPS base URL for published runbooks when testing a branch.
+- `--sql-admin-name` and `--sql-admin-object-id` together select an explicit SQL administrator in the target tenant. Otherwise, the launcher uses the CLI signed-in user. Other Graph operations still require authentication and permissions.
+- `--skip-workbooks` skips workbook deployment; `--tag KEY=VALUE` adds resource tags.
+- `--setup-only` resumes SQL/DCR initialization and workbook deployment on an **already provisioned self-contained private deployment**. Supply the original subscription, resource group, prefix, location, and any naming overrides. It checks private service settings and worker schedule associations before setup, but doesn't redeploy infrastructure or upgrade runbooks.
+
+This launcher is a new-deployment and setup-resume path, not a replacement for partial upgrades or existing-infrastructure reuse. It doesn't grant optional tenant-wide directory roles or billing permissions. Don't run two deployments against the same AOE resources at once.
+
+If Azure CLI also reports `Timeout waiting for token from portal`, switching from Az PowerShell to REST doesn't bypass authentication. Refresh the Cloud Shell browser session, or use an approved explicit `az login --tenant "<tenant-id>" --use-device-code` login or another deployment host. Follow your tenant's Conditional Access requirements; don't expose tokens in logs.
 
 ### Self-contained private deployment
 

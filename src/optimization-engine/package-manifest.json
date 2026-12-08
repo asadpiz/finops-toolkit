@@ -40,12 +40,32 @@
       {
         "source": "Invoke-PrivateDeploymentSetup.ps1",
         "destination": "Invoke-PrivateDeploymentSetup.ps1"
+      },
+      {
+        "source": "deploy_azure_optimization_engine.py",
+        "destination": "deploy_azure_optimization_engine.py"
+      },
+      {
+        "source": "Setup-LogAnalyticsTablesAndDCRs.ps1",
+        "destination": "Setup-LogAnalyticsTablesAndDCRs.ps1"
+      },
+      {
+        "source": "ftkver.txt",
+        "destination": "ftkver.txt"
       }
     ],
     "directories": [
       {
         "source": "runbooks",
         "destination": "runbooks"
+      },
+      {
+        "source": "model",
+        "destination": "model"
+      },
+      {
+        "source": "views/workbooks",
+        "destination": "views/workbooks"
       }
     ]
   }
